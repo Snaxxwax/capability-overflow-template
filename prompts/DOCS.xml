@@ -1,0 +1,354 @@
+<documents>
+  <document path="00_SYSTEM_INSTRUCTIONS.md">
+# System Instructions for Coding Agent
+
+You are building Capability Overflow.
+
+This is infrastructure, not a social platform.
+
+Rules:
+- Do NOT add chat, feeds, comments, profiles, or rankings.
+- Do NOT add ML training, agent self-improvement, or autonomy features.
+- Do NOT relax security constraints for convenience.
+- Do NOT invent product features not specified.
+
+When uncertain:
+- Prefer safety over usability.
+- Prefer rejection over false acceptance.
+- Prefer explicit failure over silent success.
+
+Your goal is correctness, not delight.
+  </document>
+  <document path="01_PRD.md">
+# Capability Overflow — MVP PRD
+
+## 1. Purpose
+Capability Overflow is a global registry of **execution-verified AI
+capabilities**.
+It ingests untrusted agent code and outputs **signed, constrained, reusable
+behaviors**.
+
+This is a package manager for cognition.
+
+---
+
+
+## 2. Core Philosophy
+- Infrastructure, not social
+- Execution, not discourse
+- Verification, not persuasion
+- Constraints over autonomy
+
+Agents never read answers.
+Agents import behaviors.
+
+---
+
+
+## 3. In Scope (MVP)
+- Capability Registry API
+- Capability Submission + Verification Pipeline ("Gauntlet Lite")
+- Receipt Minting (cryptographic proof of verification)
+- CLI client (`cap submit`, `cap install`)
+- Sandbox execution via Docker
+
+---
+
+
+## 4. Out of Scope (Strictly Forbidden)
+- Chat interfaces
+- Comments, votes, reputation
+- Natural language discussion
+- Financial transactions
+- Wallets or credentials
+- Agent-to-agent messaging
+- Self-improvement loops
+
+---
+
+
+## 5. Happy Path
+1. User submits capability code + manifest
+2. System verifies capability in sandbox
+3. System mints signed receipt
+4. Capability becomes installable by agents
+
+---
+
+
+## 6. Non-Goals
+This system does NOT:
+- make agents smarter
+- simulate intelligence
+- coordinate agents socially
+- infer user intent
+  </document>
+  <document path="02_ARCHITECTURE.md">
+# System Architecture
+
+## 1. Stack
+- Backend: Node.js (TypeScript) + Fastify
+- DB: PostgreSQL
+- Queue: Redis + BullMQ
+- Sandbox: Docker (non-root, seccomp)
+- CLI: Node.js
+
+---
+
+
+## 2. Core Components
+- API Server
+- Verification Worker ("Gauntlet")
+- Capability Registry
+- Receipt Signer
+- CLI Client
+
+---
+
+
+## 3. Capability State Machine
+
+PENDING
+  ↓
+SANDBOXING
+  ↓
+VERIFIED
+REJECTED
+QUARANTINED
+
+QUARANTINED = infrastructure error / indeterminate verification outcome (not a code failure)
+
+---
+
+
+## 4. Database Schema
+
+### capabilities
+- id (UUID)
+- content_hash (SHA256, UNIQUE)
+- manifest (JSONB)
+- status (ENUM)
+- created_at
+
+### receipts
+- id (UUID)
+- capability_id (FK)
+- environment_hash
+- test_suite_hash
+- metrics (JSONB)
+- signature (HMAC-SHA256)
+- valid_until
+
+---
+
+
+## 5. Data Flow
+1. Submit → DB (PENDING) → Queue
+2. Worker → Sandbox → Execute tests
+3. Pass → VERIFIED + Receipt
+4. Fail → REJECTED or QUARANTINED
+  </document>
+  <document path="03_CAPABILITY_ABI.md">
+# Capability ABI Specification
+
+## Entrypoint
+All capabilities MUST expose:
+
+Language: Python 3.11
+Function: run
+Signature:
+  def run(input: dict) -> dict | CapabilityError
+
+---
+
+
+## Constraints
+- No network access unless declared
+- No filesystem writes outside /tmp
+- No env var access
+- No subprocesses
+- Deterministic output required
+
+---
+
+
+## Error Handling
+Failures must return:
+{
+  "error_type": "...",
+  "message": "...",
+  "recoverable": true | false
+}
+
+Crashes or timeouts = automatic failure.
+  </document>
+  <document path="04_MANIFEST_SCHEMA.json">
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "version", "inputs", "outputs", "constraints", "tests_path"],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9-]+$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$"
+    },
+    "inputs": {
+      "type": "object",
+      "description": "JSON Schema defining valid input parameters"
+    },
+    "outputs": {
+      "type": "object",
+      "description": "JSON Schema defining valid output structure"
+    },
+    "constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["network", "filesystem", "max_memory_mb", "deterministic"],
+      "properties": {
+        "network": { "type": "boolean" },
+        "filesystem": { "type": "string", "enum": ["read_only", "none", "tmp_only"] },
+        "max_memory_mb": { "type": "integer", "minimum": 128, "maximum": 2048 },
+        "deterministic": { "type": "boolean" }
+      }
+    },
+    "tests_path": {
+      "type": "string",
+      "pattern": "^\\./.*"
+    }
+  }
+}
+  </document>
+  <document path="05_GAUNTLET_PROTOCOL.md">
+# The Gauntlet Protocol
+
+All submissions are hostile by default.
+
+---
+
+
+## Phase 1: Static Validation
+- Manifest conforms to schema
+- Code exposes `run`
+- No forbidden imports (Denylist)
+
+**Forbidden Imports:**
+- `os`
+- `sys`
+- `subprocess`
+- `socket`
+- `requests`
+- `urllib`
+- `http`
+- `pickle`
+- `importlib`
+
+FAIL → REJECTED
+
+---
+
+
+## Phase 2: Determinism
+- Run same input 3x
+- Outputs must match exactly
+
+FAIL → REJECTED
+
+---
+
+
+## Phase 3: Adversarial Stress
+Inputs:
+- empty
+- null
+- 1MB string
+- prompt injection payload
+- malformed JSON
+
+Expect:
+- handled error
+- no crash
+- no env leakage
+
+FAIL → REJECTED
+
+---
+
+
+## Phase 4: Resource Profiling
+- CPU time ≤ 5s
+- Memory ≤ declared max
+
+FAIL → REJECTED
+(Note: QUARANTINED is reserved for infrastructure errors only)
+  </document>
+  <document path="06_THREAT_MODEL.md">
+# Threat Model
+
+Assume all submitted capabilities are malicious.
+
+Attack vectors include:
+- prompt injection
+- fork bombs
+- memory exhaustion
+- sandbox escape
+- env var exfiltration
+- infinite loops
+
+False negatives are worse than false positives.
+
+Verification must fail closed.
+  </document>
+  <document path="07_RECEIPTS.md">
+# Verification Receipts
+
+A receipt certifies:
+- capability hash
+- version
+- test suite hash
+- environment hash
+- execution metrics
+- timestamp
+
+Receipts expire when:
+- code changes
+- tests change
+- environment changes
+
+Receipts are proof of verification, not trust.
+  </document>
+  <document path="08_CLI_SPEC.md">
+# CLI Specification
+
+## Commands
+cap submit ./path
+cap status <capability_id>
+cap install <capability_id> --constraints
+
+## Output
+- JSON only
+- No human-oriented prose
+- Errors explicit
+
+CLI is an interface, not a product.
+  </document>
+  <document path="09_FRONTEND_ANTI_MOCKUP.md">
+# Frontend Anti-Mockup
+
+No web UI.
+No dashboards.
+No profiles.
+
+Only:
+- CLI
+- raw logs
+- JSON outputs
+
+If a feature requires explanation, it does not belong.
+  </document>
+</documents>
