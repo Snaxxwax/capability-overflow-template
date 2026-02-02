@@ -1,0 +1,7 @@
+{
+  "name": "Capability Overflow",
+  "description": "Agent-governed workspace with Nix environment and XML bootloader.",
+  "icon": "https://www.gstatic.com/images/branding/productlogos/studio/v1/192px.svg",
+  "tags": ["antigravity", "agentic"],
+  "params": []
+}
