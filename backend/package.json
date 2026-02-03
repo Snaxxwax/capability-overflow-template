@@ -1,0 +1,23 @@
+{
+    "name": "@capability-overflow/backend",
+    "version": "0.1.0",
+    "type": "module",
+    "scripts": {
+        "dev": "tsx watch src/server.ts",
+        "build": "tsc",
+        "start": "node dist/server.js"
+    },
+    "dependencies": {
+        "@capability-overflow/shared": "file:../packages/shared",
+        "fastify": "^4.28.0",
+        "pg": "^8.12.0",
+        "bullmq": "^5.8.0",
+        "ioredis": "^5.4.0"
+    },
+    "devDependencies": {
+        "@types/node": "^20.14.0",
+        "@types/pg": "^8.11.6",
+        "tsx": "^4.15.0",
+        "typescript": "^5.5.0"
+    }
+}
