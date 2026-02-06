@@ -19,12 +19,22 @@ async function updateStatus(id, status) {
 }
 /**
  * Store verification receipt.
+ * Metrics are serialized ONCE and treated as opaque bytes for signing.
  */
 async function storeReceipt(capabilityId, environmentHash, testSuiteHash, metrics) {
     const validUntil = null; // Hash-based invalidation only (MVP)
-    const signature = signReceipt(capabilityId, environmentHash, testSuiteHash, metrics, validUntil);
+    // CRITICAL: Serialize metrics ONCE. This exact string is used for both
+    // signature and storage. Never re-serialize.
+    const metricsJson = JSON.stringify(metrics);
+    const signature = signReceipt({
+        capabilityId,
+        environmentHash,
+        testSuiteHash,
+        metricsJson,
+        validUntil,
+    });
     await query(`INSERT INTO receipts (capability_id, environment_hash, test_suite_hash, metrics, signature, valid_until)
-     VALUES ($1, $2, $3, $4, $5, $6)`, [capabilityId, environmentHash, testSuiteHash, JSON.stringify(metrics), signature, validUntil]);
+     VALUES ($1, $2, $3, $4, $5, $6)`, [capabilityId, environmentHash, testSuiteHash, metricsJson, signature, validUntil]);
 }
 /**
  * Gauntlet state machine processor.

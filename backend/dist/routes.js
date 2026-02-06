@@ -56,10 +56,9 @@ export async function registerRoutes(app) {
             });
         }
         // Insert capability with PENDING status
-        // ONLY persist: content_hash, manifest, status (NO code)
-        const [inserted] = await query(`INSERT INTO capabilities (content_hash, manifest, status)
-       VALUES ($1, $2, 'PENDING')
-       RETURNING id`, [contentHash, JSON.stringify(manifest)]);
+        const [inserted] = await query(`INSERT INTO capabilities (content_hash, code, manifest, status)
+       VALUES ($1, $2, $3, 'PENDING')
+       RETURNING id`, [contentHash, code, JSON.stringify(manifest)]);
         // Queue for verification with code in job data (transient)
         // Ensure job payload is not retained in Redis after processing.
         await gauntletQueue.add('verify', {
@@ -68,7 +67,7 @@ export async function registerRoutes(app) {
             manifest,
         }, {
             removeOnComplete: true,
-            removeOnFail: { count: 100 },
+            removeOnFail: true,
         });
         return reply.status(202).send({
             capability_id: inserted.id,
@@ -107,11 +106,251 @@ export async function registerRoutes(app) {
             } : null,
         });
     });
-    // POST /verify-receipt - Verify a receipt signature
-    // Source: 07_RECEIPTS.md
-    app.post('/verify-receipt', async (request, reply) => {
-        const { capability_id, environment_hash, test_suite_hash, metrics, valid_until, signature, } = request.body;
-        const isValid = verifyReceipt(capability_id, environment_hash, test_suite_hash, metrics, valid_until ? new Date(valid_until) : null, signature);
+    app.post('/verify-receipt', {
+        schema: {
+            body: {
+                type: 'object',
+                required: ['capability_id', 'environment_hash', 'test_suite_hash', 'metrics_json', 'signature'],
+                properties: {
+                    capability_id: { type: 'string' },
+                    environment_hash: { type: 'string' },
+                    test_suite_hash: { type: 'string' },
+                    metrics_json: { type: 'string' }, // Reject non-string
+                    valid_until: { type: ['string', 'null'] },
+                    signature: { type: 'string' },
+                },
+            },
+        },
+    }, async (request, reply) => {
+        const { capability_id, environment_hash, test_suite_hash, metrics_json, valid_until, signature, } = request.body;
+        // Verify using exact bytes - no re-serialization
+        const isValid = verifyReceipt({
+            capabilityId: capability_id,
+            environmentHash: environment_hash,
+            testSuiteHash: test_suite_hash,
+            metricsJson: metrics_json,
+            validUntil: valid_until ? new Date(valid_until) : null,
+            signature,
+        });
         return reply.send({ valid: isValid });
+    });
+    // POST /receipt-selfcheck/:id - Verify stored receipt integrity
+    // This checks for receipt corruption, DB tampering, or signing key mismatch.
+    // This is NOT "re-verification" (which would rerun the gauntlet).
+    app.post('/receipt-selfcheck/:id', async (request, reply) => {
+        const { id } = request.params;
+        // Get capability and latest receipt
+        const capability = await queryOne('SELECT id, content_hash, manifest, status FROM capabilities WHERE id = $1', [id]);
+        if (!capability) {
+            return reply.status(404).send({
+                error_type: 'NOT_FOUND',
+                message: 'Capability not found',
+            });
+        }
+        if (capability.status !== 'VERIFIED') {
+            return reply.status(400).send({
+                error_type: 'INVALID_STATE',
+                message: `Cannot selfcheck capability in state: ${capability.status}`,
+            });
+        }
+        // Get the receipt
+        const receipt = await queryOne(`SELECT capability_id, environment_hash, test_suite_hash, metrics, signature, valid_until
+                 FROM receipts WHERE capability_id = $1
+                 ORDER BY id DESC LIMIT 1`, [id]);
+        if (!receipt) {
+            return reply.status(400).send({
+                error_type: 'NO_RECEIPT',
+                message: 'No receipt found for verified capability',
+            });
+        }
+        // Verify the stored receipt signature
+        // metrics is stored as JSON string in database - use as-is
+        const isValid = verifyReceipt({
+            capabilityId: receipt.capability_id,
+            environmentHash: receipt.environment_hash,
+            testSuiteHash: receipt.test_suite_hash,
+            metricsJson: receipt.metrics, // Already a string from DB
+            validUntil: receipt.valid_until ? new Date(receipt.valid_until) : null,
+            signature: receipt.signature,
+        });
+        if (!isValid) {
+            // Signature mismatch = possible tampering, quarantine
+            await query('UPDATE capabilities SET status = $1 WHERE id = $2', ['QUARANTINED', id]);
+            return reply.send({
+                selfcheck: 'FAILED',
+                reason: 'Receipt signature verification failed - possible tampering',
+                action: 'QUARANTINED',
+            });
+        }
+        return reply.send({
+            selfcheck: 'PASSED',
+            capability_id: id,
+            receipt_valid: true,
+        });
+    });
+    app.post('/install', {
+        schema: {
+            body: {
+                type: 'object',
+                required: ['ref', 'constraints'],
+                properties: {
+                    ref: { type: 'string', pattern: '^[a-z0-9-]+@.+$' },
+                    constraints: {
+                        type: 'object',
+                        required: ['network', 'filesystem', 'max_memory_mb', 'deterministic'],
+                        properties: {
+                            network: { type: 'boolean' },
+                            filesystem: { type: 'string', enum: ['read_only', 'none', 'tmp_only'] },
+                            max_memory_mb: { type: 'integer', minimum: 128, maximum: 2048 },
+                            deterministic: { type: 'boolean' },
+                        },
+                    },
+                },
+            },
+        },
+    }, async (request, reply) => {
+        const { ref, constraints } = request.body;
+        // Parse ref: capability-name@version
+        const atIndex = ref.indexOf('@');
+        if (atIndex === -1) {
+            return reply.status(400).send({
+                error_type: 'INVALID_REF',
+                message: `Invalid ref format: ${ref}. Expected: name@version`,
+            });
+        }
+        const name = ref.slice(0, atIndex);
+        const versionSpec = ref.slice(atIndex + 1);
+        // Find all VERIFIED capabilities matching name
+        const candidates = await query(`SELECT id, content_hash, code, manifest::text as manifest, status
+                 FROM capabilities
+                 WHERE manifest->>'name' = $1 AND status = 'VERIFIED'
+                 ORDER BY manifest->>'version' DESC`, [name]);
+        if (candidates.length === 0) {
+            // Check if capability exists at all
+            const exists = await queryOne(`SELECT id FROM capabilities WHERE manifest->>'name' = $1 LIMIT 1`, [name]);
+            if (!exists) {
+                return reply.status(404).send({
+                    error_type: 'NOT_FOUND',
+                    message: `Capability '${name}' does not exist`,
+                });
+            }
+            return reply.status(400).send({
+                error_type: 'INVALID_STATE',
+                message: `Capability '${name}' exists but is not VERIFIED`,
+            });
+        }
+        const { satisfiesRange, parseSemVer, compareSemVer } = await import('./semver.js');
+        const evaluatedCandidates = candidates.map(cap => {
+            const manifest = typeof cap.manifest === 'string'
+                ? JSON.parse(cap.manifest)
+                : cap.manifest;
+            const capVersion = manifest.version;
+            const version_match = satisfiesRange(capVersion, versionSpec);
+            if (!version_match) {
+                return { cap, manifest, version_match: false, constraint_match: false, reason: `version ${capVersion} does not satisfy ${versionSpec}` };
+            }
+            // Constraint matching
+            const capConstraints = manifest.constraints;
+            const constraint_match = (capConstraints.deterministic || !constraints.deterministic) &&
+                capConstraints.max_memory_mb >= constraints.max_memory_mb &&
+                (!constraints.network || !capConstraints.network || capConstraints.network);
+            const reason = constraint_match
+                ? 'version and constraints match'
+                : `version ${capVersion} matches but constraints incompatible`;
+            return { cap, manifest, version_match, constraint_match, reason };
+        });
+        // Filter to matching candidates
+        const matchingCandidates = evaluatedCandidates.filter(c => c.version_match && c.constraint_match);
+        // Stable sort: highest version first, then by issued_at (created_at)
+        matchingCandidates.sort((a, b) => {
+            const vA = parseSemVer(a.manifest.version);
+            const vB = parseSemVer(b.manifest.version);
+            if (vA && vB) {
+                const cmp = compareSemVer(vB, vA); // Descending
+                if (cmp !== 0)
+                    return cmp;
+            }
+            // Tie-breaker: issued_at (newer first) - using id as proxy since DB query doesn't include created_at
+            return a.cap.id.localeCompare(b.cap.id);
+        });
+        // Build resolution trace
+        const resolution_trace = {
+            candidates: evaluatedCandidates.map(c => ({
+                id: c.cap.id,
+                version: c.manifest.version,
+                constraint_match: c.constraint_match,
+                reason: c.reason,
+            })),
+            selected_id: matchingCandidates.length > 0 ? matchingCandidates[0].cap.id : '',
+            selection_reason: matchingCandidates.length > 0
+                ? `Selected ${matchingCandidates[0].manifest.version}: highest version satisfying ${versionSpec}`
+                : `No candidates satisfy ${versionSpec} with given constraints`,
+            tie_breaker_used: matchingCandidates.length > 1 ? 'version' : undefined,
+        };
+        let selectedCapability = null;
+        if (matchingCandidates.length > 0) {
+            selectedCapability = { cap: matchingCandidates[0].cap, manifest: matchingCandidates[0].manifest };
+        }
+        if (!selectedCapability) {
+            // Check if version exists but constraints don't match
+            const versionExists = candidates.some(cap => {
+                const manifest = typeof cap.manifest === 'string'
+                    ? JSON.parse(cap.manifest)
+                    : cap.manifest;
+                return manifest.version === versionSpec || versionSpec === '*';
+            });
+            if (versionExists) {
+                return reply.status(400).send({
+                    error_type: 'CONSTRAINT_VIOLATION',
+                    message: `Version '${versionSpec}' exists but constraints are incompatible`,
+                });
+            }
+            return reply.status(400).send({
+                error_type: 'NO_MATCH',
+                message: `No version satisfies '${ref}'`,
+            });
+        }
+        // Get receipt for selected capability
+        const receipt = await queryOne(`SELECT capability_id, environment_hash, test_suite_hash, 
+                        metrics::text as metrics, valid_until::text, signature
+                 FROM receipts WHERE capability_id = $1
+                 ORDER BY id DESC LIMIT 1`, [selectedCapability.cap.id]);
+        if (!receipt) {
+            return reply.status(400).send({
+                error_type: 'INVALID_STATE',
+                message: 'Capability is VERIFIED but has no receipt',
+            });
+        }
+        // Build artifact digest from code hash
+        const artifactBytes = Buffer.from(selectedCapability.cap.code, 'utf8');
+        const artifactDigest = `sha256:${selectedCapability.cap.content_hash}`;
+        // Build install bundle
+        const manifest = selectedCapability.manifest;
+        const bundle = {
+            capability: {
+                id: selectedCapability.cap.id,
+                name: manifest.name,
+                version: manifest.version,
+            },
+            artifact: {
+                digest: artifactDigest,
+                transport: 'inline_b64',
+                source: artifactBytes.toString('base64'),
+                size_bytes: artifactBytes.length,
+            },
+            receipt: {
+                capability_id: receipt.capability_id,
+                environment_hash: receipt.environment_hash,
+                test_suite_hash: receipt.test_suite_hash,
+                metrics_json: receipt.metrics, // Exact bytes from DB
+                valid_until: receipt.valid_until,
+                signature: receipt.signature,
+            },
+            policy: {
+                constraints: manifest.constraints,
+            },
+            resolution_trace,
+        };
+        return reply.send(bundle);
     });
 }

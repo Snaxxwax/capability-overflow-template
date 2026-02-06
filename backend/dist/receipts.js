@@ -1,5 +1,6 @@
 // Receipt Signing and Verification
 // Source: 07_RECEIPTS.md
+// CRITICAL: This module MUST produce byte-identical output to worker/src/receipts.ts
 import { createHmac, createHash } from 'crypto';
 const SIGNING_KEY_VAR = 'RECEIPT_SIGNING_KEY';
 /**
@@ -14,36 +15,73 @@ function getSigningKey() {
     return key;
 }
 /**
+ * Recursively canonicalize a value for JSON serialization.
+ * - Arrays: canonicalize each element
+ * - Objects: sort keys lexicographically, canonicalize each value
+ * - Primitives: return as-is
+ */
+function canonicalize(value) {
+    if (Array.isArray(value)) {
+        return value.map(canonicalize);
+    }
+    if (value && typeof value === 'object') {
+        const obj = value;
+        const sorted = {};
+        for (const key of Object.keys(obj).sort()) {
+            sorted[key] = canonicalize(obj[key]);
+        }
+        return sorted;
+    }
+    return value;
+}
+/**
  * Compute SHA256 hash of canonical JSON serialization.
- * Canonical = keys sorted lexicographically, no whitespace, UTF-8.
+ * Canonical = keys sorted lexicographically (deep), no whitespace, UTF-8.
  */
 export function canonicalJsonHash(obj) {
-    const canonical = JSON.stringify(obj, Object.keys(obj).sort());
+    const canonical = JSON.stringify(canonicalize(obj));
     return createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+/**
+ * Hash metrics as opaque bytes. Once metrics are captured, they are
+ * never re-serialized - we hash the original JSON string directly.
+ */
+export function metricsToOpaqueHash(metricsJson) {
+    return createHash('sha256').update(metricsJson, 'utf8').digest('hex');
 }
 /**
  * Build the canonical payload for HMAC signature.
  * Order: capability_id | environment_hash | test_suite_hash | metrics_hash | valid_until
  */
-export function buildSignaturePayload(capabilityId, environmentHash, testSuiteHash, metrics, validUntil) {
-    const metricsHash = canonicalJsonHash(metrics);
+export function buildSignaturePayload(capabilityId, environmentHash, testSuiteHash, metricsHash, validUntil) {
     const validUntilStr = validUntil ? validUntil.toISOString() : 'NULL';
     return `${capabilityId}|${environmentHash}|${testSuiteHash}|${metricsHash}|${validUntilStr}`;
 }
 /**
  * Sign a receipt payload using HMAC-SHA256.
+ * Uses object params to prevent positional argument mistakes.
  */
-export function signReceipt(capabilityId, environmentHash, testSuiteHash, metrics, validUntil) {
-    const payload = buildSignaturePayload(capabilityId, environmentHash, testSuiteHash, metrics, validUntil);
+export function signReceipt(params) {
+    const { capabilityId, environmentHash, testSuiteHash, metricsJson, validUntil } = params;
+    const metricsHash = metricsToOpaqueHash(metricsJson);
+    const payload = buildSignaturePayload(capabilityId, environmentHash, testSuiteHash, metricsHash, validUntil);
     const key = getSigningKey();
     return createHmac('sha256', key).update(payload, 'utf8').digest('hex');
 }
 /**
  * Verify a receipt signature.
  * Returns true if and only if the HMAC matches.
+ * Uses object params to prevent positional argument mistakes.
  */
-export function verifyReceipt(capabilityId, environmentHash, testSuiteHash, metrics, validUntil, signature) {
-    const expectedSignature = signReceipt(capabilityId, environmentHash, testSuiteHash, metrics, validUntil);
+export function verifyReceipt(params) {
+    const { capabilityId, environmentHash, testSuiteHash, metricsJson, validUntil, signature } = params;
+    const expectedSignature = signReceipt({
+        capabilityId,
+        environmentHash,
+        testSuiteHash,
+        metricsJson,
+        validUntil,
+    });
     // Timing-safe comparison
     if (expectedSignature.length !== signature.length) {
         return false;

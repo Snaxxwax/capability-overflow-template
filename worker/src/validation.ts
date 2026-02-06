@@ -9,9 +9,15 @@ const FORBIDDEN_IMPORTS = [
     'socket',
     'requests',
     'urllib',
+    'urllib3',
     'http',
+    'ftplib',
+    'smtplib',
+    'telnetlib',
+    'xmlrpc',
     'pickle',
     'importlib',
+    'pty',
 ] as const;
 
 const IMPORT_PATTERNS = FORBIDDEN_IMPORTS.map((mod) => new RegExp(

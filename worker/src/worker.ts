@@ -26,6 +26,7 @@ async function updateStatus(id: string, status: CapabilityStatus): Promise<void>
 
 /**
  * Store verification receipt.
+ * Metrics are serialized ONCE and treated as opaque bytes for signing.
  */
 async function storeReceipt(
     capabilityId: string,
@@ -34,12 +35,21 @@ async function storeReceipt(
     metrics: ExecutionMetrics
 ): Promise<void> {
     const validUntil = null; // Hash-based invalidation only (MVP)
-    const signature = signReceipt(capabilityId, environmentHash, testSuiteHash, metrics, validUntil);
+    // CRITICAL: Serialize metrics ONCE. This exact string is used for both
+    // signature and storage. Never re-serialize.
+    const metricsJson = JSON.stringify(metrics);
+    const signature = signReceipt({
+        capabilityId,
+        environmentHash,
+        testSuiteHash,
+        metricsJson,
+        validUntil,
+    });
 
     await query(
         `INSERT INTO receipts (capability_id, environment_hash, test_suite_hash, metrics, signature, valid_until)
      VALUES ($1, $2, $3, $4, $5, $6)`,
-        [capabilityId, environmentHash, testSuiteHash, JSON.stringify(metrics), signature, validUntil]
+        [capabilityId, environmentHash, testSuiteHash, metricsJson, signature, validUntil]
     );
 }
 

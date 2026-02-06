@@ -17,6 +17,7 @@ CREATE TYPE capability_status AS ENUM (
 CREATE TABLE capabilities (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   content_hash VARCHAR(64) NOT NULL UNIQUE,
+  code TEXT NOT NULL,           -- Phase B: artifact source for execution
   manifest JSONB NOT NULL,
   status capability_status NOT NULL DEFAULT 'PENDING',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
