@@ -9,7 +9,7 @@
     },
     "dependencies": {
         "@capability-overflow/shared": "file:../packages/shared",
-        "bullmq": "^5.8.0",
+        "bullmq": "^5.76.5",
         "ioredis": "^5.4.0",
         "pg": "^8.12.0"
     },
